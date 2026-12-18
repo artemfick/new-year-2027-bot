@@ -2,6 +2,7 @@
 Бот-обратный отсчёт до Нового года для Телеграм-группы.
 
 Что делает:
+  alarm     — дождаться ближайшей отправки, если до неё осталось до 50 минут.
   countdown — каждый день в 00:00 МСК: стикер «До Нового года N дней».
               1 января в 00:00 МСК вместо этого: «московские, с Новым годом 🎄» + стикер.
   eve       — 31 декабря в 20:00 МСК: стикер «С наступающим Новым годом!»
@@ -15,14 +16,14 @@
   python bot.py chats — показать chat_id чатов, где бот видел сообщения
   python bot.py list  — показать стикеры пака по порядку
 
-Расписание запускает скрипт заранее, а он сам дожидается точного времени.
-Так GitHub, который иногда опаздывает на 5–30 минут, не сдвигает поздравление.
+Внешний будильник и резервный запуск GitHub используют alarm.
+Опоздавший запуск не рассылает пропущенные поздравления ночью.
 
 Переменные окружения:
   BOT_TOKEN   — токен от @BotFather
   CHAT_IDS    — chat_id через запятую
   STICKER_SET — имя пака (то, что после t.me/addstickers/)
-  MANUAL=1    — ручной запуск: отправить сразу, без ожидания (для проверки)
+  MANUAL=1    — отправить сразу (кроме alarm)
 """
 import datetime as dt
 import json
@@ -42,6 +43,8 @@ TEXT_TOLYATTI = "ну че, тольяттинские, с нгшкой чтол
 TEXT_MOSCOW = "московские, с Новым годом 🎄"
 
 EVE_TIME = dt.time(20, 0)              # когда слать «С наступающим» 31 декабря (МСК)
+MAX_LEAD = dt.timedelta(minutes=50)
+MAX_DELAY = dt.timedelta(minutes=1)
 
 # Порядок стикеров в паке: №0 = «100 дней» … №99 = «1 день»,
 # №100 = «С наступающим Новым годом!», №101 = «С Новым годом!»
@@ -73,11 +76,9 @@ def call(method, **params):
 
 # ── Когда и что отправлять ─────────────────────────────────────────────
 def next_midnight(tz, now):
-    """Ближайшая полночь в поясе tz. Если запуск опоздал (уже после полуночи,
-    но раньше 6 утра) — берём только что прошедшую, и тогда отправим сразу."""
+    """Следующая полночь в поясе tz."""
     local = now.astimezone(tz)
-    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
-    return midnight if local.hour < 6 else midnight + dt.timedelta(days=1)
+    return dt.datetime.combine(local.date() + dt.timedelta(days=1), dt.time(), tz)
 
 
 def countdown_actions(msk_date):
@@ -107,33 +108,56 @@ def plan(mode, now, manual=False):
     sys.exit(f"Неизвестный режим: {mode}")
 
 
+def alarm_plan(now):
+    """Выбираем событие по московскому времени на старте, независимо от источника запуска."""
+    local = now.astimezone(MSK)
+    modes = ["countdown"]
+    if (local.month, local.day) == (12, 31):
+        modes = ["eve", "togliatti", "countdown"]
+    for mode in modes:
+        target, actions = plan(mode, now)
+        # Следующий запуск в очереди начнётся уже после этого срока.
+        if dt.timedelta(0) < target - now <= MAX_LEAD:
+            return target, actions
+    return now, []
+
+
 # ── Команды ─────────────────────────────────────────────────────────────
+def utc_now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
 def run(mode):
-    manual = env("MANUAL") == "1"
-    now = dt.datetime.now(dt.timezone.utc)
-    target, actions = plan(mode, now, manual)
-    if not actions:
-        print(f"[{mode}] на {target.astimezone(MSK):%d.%m %H:%M} МСК отправлять нечего.")
+    manual = mode != "alarm" and env("MANUAL") == "1"
+    now = utc_now()
+    target, actions = alarm_plan(now) if mode == "alarm" else plan(mode, now, manual)
+    if not actions or (not manual and target <= now):
+        print(f"[{mode}] в {now.astimezone(MSK):%d.%m %H:%M:%S} МСК нет ближайших отправок.")
         return
 
-    chat_ids = get_chat_ids()
+    chat_ids = get_chat_ids(allow_override=mode != "alarm")
     stickers = call("getStickerSet", name=env("STICKER_SET", required=True))["stickers"]
     if len(stickers) <= IDX_NEW_YEAR:
         sys.exit(f"В паке {len(stickers)} стикеров, а нужно минимум {IDX_NEW_YEAR + 1}. Пак изменился?")
 
-    wait = (target - dt.datetime.now(dt.timezone.utc)).total_seconds()
-    if wait > 0:
-        print(f"[{mode}] жду до {target.astimezone(MSK):%d.%m %H:%M:%S} МСК ({wait / 60:.0f} мин)")
-        time.sleep(wait)
+    if not manual:
+        print(f"[{mode}] жду до {target.astimezone(MSK):%d.%m %H:%M:%S} МСК", flush=True)
+        while (wait := (target - utc_now()).total_seconds()) > 0:
+            time.sleep(min(wait, 60))
+        if utc_now() - target >= MAX_DELAY:
+            sys.exit(f"[{mode}] пропускаю отправку, её минута уже прошла.")
 
-    failed = []
+    print(f"[{mode}] начинаю отправку в {utc_now().astimezone(MSK):%d.%m %H:%M:%S} МСК")
     send_all(mode, chat_ids, actions, stickers)
 
 
-def get_chat_ids():
+def get_chat_ids(allow_override=True):
     """Кому отправлять: TO_CHATS (если задано при ручном запуске), иначе CHAT_IDS."""
-    raw = env("TO_CHATS") or env("CHAT_IDS", required=True)
-    return [c.strip() for c in raw.split(",") if c.strip()]
+    raw = (allow_override and env("TO_CHATS")) or env("CHAT_IDS", required=True)
+    ids = list(dict.fromkeys(c.strip() for c in raw.split(",") if c.strip()))
+    if not ids:
+        sys.exit("Пустой список чатов")
+    return ids
 
 
 def send_all(mode, chat_ids, actions, stickers=None):
